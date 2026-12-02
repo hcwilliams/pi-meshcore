@@ -1,5 +1,6 @@
 #pragma once
 
+#include <stdio.h>
 #include "LinuxSX1262.h"
 #include "RadioLibWrappers.h"
 
@@ -13,6 +14,24 @@ public:
     ((LinuxSX1262 *)_radio)->setBandwidth(bw);
     ((LinuxSX1262 *)_radio)->setCodingRate(cr);
     updatePreamble(sf);
+  }
+
+  // Diagnostic: one line per reception, good or corrupted, with the frequency offset the chip
+  // measured for it. A large or drifting offset makes packets fail their checksum on this narrow channel.
+  int recvRaw(uint8_t* bytes, int sz) override {
+    uint32_t errs = getPacketsRecvErrors();
+    int len = RadioLibWrapper::recvRaw(bytes, sz);
+    bool bad = getPacketsRecvErrors() != errs;
+#ifdef LINUX_RADIO_DIAG
+    if (len > 0 || bad) {
+      LinuxSX1262* r = (LinuxSX1262 *)_radio;
+      printf("RXDIAG %s len=%d snr=%.2f rssi=%.0f ferr=%.0f\n", bad ? "crc" : "ok", len, r->getSNR(), r->getRSSI(), r->getFrequencyError());
+      fflush(stdout);
+    }
+#else
+    (void)bad;
+#endif
+    return len;
   }
 
   bool isReceivingPacket() override {

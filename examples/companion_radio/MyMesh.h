@@ -20,6 +20,8 @@
 #include <LittleFS.h>
 #elif defined(ESP32)
 #include <SPIFFS.h>
+#elif defined(ARDULINUX_PLATFORM)
+#include <ArduLinuxFS.h>
 #endif
 
 #include "DataStore.h"
@@ -145,6 +147,9 @@ protected:
   void sendFloodScoped(const mesh::GroupChannel& channel, mesh::Packet* pkt, uint32_t delay_millis=0) override;
 
   void logRxRaw(float snr, float rssi, const uint8_t raw[], int len) override;
+#if defined(ARDULINUX_PLATFORM)
+  void logTx(mesh::Packet* packet, int len) override;
+#endif
   bool isAutoAddEnabled() const override;
   bool shouldAutoAddContactType(uint8_t type) const override;
   bool shouldOverwriteWhenFull() const override;
@@ -188,6 +193,8 @@ protected:
   bool getContactForSave(uint32_t idx, ContactInfo& contact) override { return getContactByIdx(idx, contact); }
   bool onChannelLoaded(uint8_t channel_idx, const ChannelDetails& ch) override { return setChannel(channel_idx, ch); }
   bool getChannelForSave(uint8_t channel_idx, ChannelDetails& ch) override { return getChannel(channel_idx, ch); }
+
+  mesh::Packet* createAdvertByPolicy();   // this node's advert, with its position as the location policy allows
 
   void clearPendingReqs() {
     pending_login = pending_status = pending_telemetry = pending_discovery = pending_req = 0;
@@ -261,6 +268,27 @@ private:
   uint8_t *sign_data;
   uint32_t sign_data_len;
   unsigned long dirty_contacts_expiry;
+#if defined(ARDULINUX_PLATFORM)
+  // Quick resend: a packet of ours is passed on by a repeater within a second or so, and this radio
+  // normally overhears that. If it does not, the same packet is sent again (anyone who did get it
+  // ignores the copy), instead of waiting out the whole reply time. A routed packet is watched for
+  // the first repeater of its route, a flood for any repeater at all. An answer from the node it
+  // was meant for ends the watch as well.
+  struct HopWatch {
+    bool used, flood;
+    uint8_t hash[MAX_HASH_SIZE];
+    uint8_t hops, sends, first[4], first_len, dest;
+    uint16_t len;
+    unsigned long due;
+    mesh::Packet pkt;
+  };
+  static const int HOP_WATCHES = 6;
+  static const int HOP_SENDS = 5;      // sendings in all of a routed packet
+  static const int FLOOD_SENDS = 4;    // and of a flood
+  HopWatch _hop_watch[HOP_WATCHES];
+  unsigned long hopWait(const HopWatch* w);
+  void checkHopWatches();
+#endif
 
   TransportKey send_scope;
 

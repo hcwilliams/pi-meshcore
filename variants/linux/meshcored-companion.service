@@ -1,0 +1,25 @@
+# /etc/systemd/system/meshcored-companion.service
+[Unit]
+Description=Meshcore companion node with web page (meshcored-companion)
+# Shares the radio owned by meshcored. Either may start first, and the companion
+# reconnects by itself if meshcored restarts.
+After=network.target meshcored.service
+Wants=network.target meshcored.service
+
+[Service]
+Type=simple
+# Same user as meshcored: the shared-radio socket lives in its 0700 /run/meshcored.
+User=meshcore
+Group=meshcore
+ExecStart=/usr/bin/meshcored-companion --fsdir /var/lib/meshcore-companion
+WorkingDirectory=/var/lib/meshcore-companion
+Restart=on-failure
+RestartSec=5
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+StateDirectory=meshcore-companion
+
+[Install]
+WantedBy=multi-user.target

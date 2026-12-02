@@ -16,10 +16,51 @@
 StdRNG fast_rng;
 SimpleMeshTables tables;
 
-MyMesh the_mesh(board, radio_driver, *new ArduinoMillis(), fast_rng, rtc_clock, tables);
+#if defined(ARDULINUX_PLATFORM)
+  // The mesh talks to the radio through a hub, so a companion daemon on the same
+  // machine can share it (off unless radio_share_path is set in meshcored.ini).
+  #include <helpers/linux/SharedRadio.h>
+  static SharedRadioHub shared_radio_hub(radio_driver);
+  MyMesh the_mesh(board, shared_radio_hub, *new ArduinoMillis(), fast_rng, rtc_clock, tables);
 
-// CLI console stream. On Linux the interactive CLI runs over a Unix-domain
-// socket (so the socket carries only the CLI while Serial keeps the logs); on
+  // Whether this repeater re-broadcasts flood packets sent by the node sharing its radio.
+  // On unless turned off with 'set repeat.cohost off'; kept in a one-byte file beside the other settings.
+  #define COHOST_REPEAT_FILE "/cohost_repeat"
+  static bool cohost_repeat = true;
+  static void cohostLoad() {
+    File f = ArduLinuxFS.open(COHOST_REPEAT_FILE, "r");
+    if (f) {
+      int ch = f.read();
+      if (ch == '0' || ch == '1') cohost_repeat = (ch == '1');
+      f.close();
+    }
+  }
+  bool cohostBlocksForward(const mesh::Packet *packet) {
+    return !cohost_repeat && shared_radio_hub.cameFromClient(packet->getPayloadType(), packet->payload, packet->payload_len);
+  }
+  bool cohostCommand(const char *command, char *reply) {
+    if (strcmp(command, "get repeat.cohost") == 0) {
+      sprintf(reply, "> %s", cohost_repeat ? "on" : "off");
+      return true;
+    }
+    if (memcmp(command, "set repeat.cohost ", 18) == 0) {
+      const char *v = command + 18;
+      if (strcmp(v, "on") != 0 && strcmp(v, "off") != 0) { strcpy(reply, "Error, must be on or off"); return true; }
+      cohost_repeat = (strcmp(v, "on") == 0);
+      File f = ArduLinuxFS.open(COHOST_REPEAT_FILE, "w");
+      bool saved = false;
+      if (f) { saved = f.write((uint8_t)(cohost_repeat ? '1' : '0')) == 1; f.close(); }
+      strcpy(reply, saved ? "OK" : "OK - but not saved, it will be forgotten on restart");
+      return true;
+    }
+    return false;
+  }
+#else
+  MyMesh the_mesh(board, radio_driver, *new ArduinoMillis(), fast_rng, rtc_clock, tables);
+#endif
+
+// CLI console stream. On Linux the interactive CLI runs over a pseudo-terminal
+// (so the terminal carries only the CLI while Serial keeps the logs); on
 // MCU targets, and as the Linux fallback, it is just Serial.
 #if defined(ARDULINUX_PLATFORM) || defined(LINUX_PLATFORM)
   #include <helpers/LinuxConsole.h>
@@ -134,6 +175,18 @@ void setup() {
 
   the_mesh.begin(fs);
 
+#if defined(ARDULINUX_PLATFORM)
+  cohostLoad();
+  if (!cohost_repeat) Serial.println("Not repeating flood packets from the node sharing this radio (repeat.cohost is off)");
+  if (board.config.radio_share_path[0]) {
+    if (shared_radio_hub.listen(board.config.radio_share_path)) {
+      Serial.print("Radio shared on "); Serial.println(shared_radio_hub.path());
+    } else {
+      Serial.println("Radio sharing: unavailable (see stderr)");
+    }
+  }
+#endif
+
 #ifdef DISPLAY_CLASS
   ui_task.begin(the_mesh.getNodePrefs(), FIRMWARE_BUILD_DATE, FIRMWARE_VERSION);
 #endif
@@ -223,6 +276,12 @@ void loop() {
   }
 #endif
 
+#if defined(ARDULINUX_PLATFORM)
+  {
+    NodePrefs* p = the_mesh.getNodePrefs();   // keep the companion daemon told of the radio settings
+    shared_radio_hub.setReportedParams(p->freq, p->bw, p->sf, p->cr, p->tx_power_dbm);
+  }
+#endif
   the_mesh.loop();
   sensors.loop();
 #ifdef DISPLAY_CLASS

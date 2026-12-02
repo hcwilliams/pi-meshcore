@@ -78,6 +78,14 @@ public:
 
   virtual float getLastRSSI() const { return 0; }
   virtual float getLastSNR() const { return 0; }
+
+  /**
+   * \brief  optional, for a radio built from two antennas: which of them heard the packet last returned by recvRaw().
+   * \param  src  0 = the (main) radio only, 1 = the second radio only, 2 = both
+   * \param  main_snr4, main_rssi  the main radio's SNR x4 and RSSI (when src != 1); yagi_snr4, yagi_rssi: the second radio's figures (when src != 0)
+   * \returns false for an ordinary single radio (the default): nothing is recorded
+   */
+  virtual bool getLastRxSource(uint8_t& src, int8_t& main_snr4, int8_t& main_rssi, int8_t& yagi_snr4, int8_t& yagi_rssi) const { return false; }
 };
 
 /**

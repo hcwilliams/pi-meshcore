@@ -64,6 +64,12 @@ MultiSerialInterface interface_manager;
   #endif
 #endif
 
+// include web (HTTP + WebSocket) interface, linux only
+#if defined(ENABLE_WEB_INTERFACE)
+  #include <helpers/linux/WebCompanionInterface.h>
+  WebCompanionInterface web_interface;
+#endif
+
 // include usb interface
 #if defined(ENABLE_USB_INTERFACE)
   #include <helpers/ArduinoSerialInterface.h>
@@ -104,6 +110,9 @@ MultiSerialInterface interface_manager;
 #elif defined(ESP32)
   #include <SPIFFS.h>
   DataStore store(SPIFFS, rtc_clock);
+#elif defined(ARDULINUX_PLATFORM)
+  // the VFS root is established by the ArduLinux core from --fsdir
+  DataStore store(ArduLinuxFS, rtc_clock);
 #endif
 
 /* GLOBAL OBJECTS */
@@ -116,11 +125,65 @@ StdRNG fast_rng;
 SimpleMeshTables tables;
 MyMesh the_mesh(radio_driver, fast_rng, rtc_clock, tables, store);
 
+#if defined(ENABLE_WEB_INTERFACE)
+// called by MyMesh for each received message it queues: lets the page show the route it took
+void webNoteMessagePath(const uint8_t frame[], int len, const mesh::Packet *pkt) {
+  // (pkt->_rx_*: which antenna(s) of a dual-antenna radio heard this very packet, set by the Dispatcher when it was
+  // received: the message may be handed on some time after that, so the radio's "last" figures would be another packet's)
+  RxSourceInfo rx = { pkt->_rx_src, pkt->_rx_main_snr, 0, pkt->_rx_yagi_snr, pkt->_rx_yagi_rssi };
+  web_interface.notePath(frame, len, pkt->isRouteFlood() ? pkt->path_len : 0, pkt->path, &rx);
+}
+// called by MyMesh for each packet it has sent: remembered so observers can be asked about it
+void webNoteOwnTx(const mesh::Packet *pkt) {
+  uint8_t raw[MAX_TRANS_UNIT + 8];
+  uint8_t n = pkt->writeTo(raw);
+  web_interface.noteOwnTx(raw, n);
+}
+// called by MyMesh when it stops watching a packet of ours for its first hop
+void webNoteHop(uint8_t type, uint8_t dest, bool passed, uint8_t sends) {
+  web_interface.noteHop(type, dest, passed, sends);
+}
+// called by MyMesh for each advert it accepts, with the repeaters the advert came through
+void webNoteAdvertPath(const uint8_t* pub_key, uint8_t path_len, const uint8_t* path) {
+  web_interface.noteAdvertPath(pub_key, path_len, path);
+}
+#endif
+
 /* END GLOBAL OBJECTS */
 
 void halt() {
   while (1) ;
 }
+
+// Diagnostic: record the last boot/loop stage reached in a retained register (GPREGRET2) and
+// arm the watchdog, so a hard hang resets the board and the next boot shows where it stopped.
+#if defined(BOOT_STAGE_TRACE) && defined(NRF52_PLATFORM)
+  #include <nrf_sdm.h>
+  #include <nrf_soc.h>
+  #include <nrf_wdt.h>
+  static uint8_t trace_loop_base = 0x10;   // 0x1n = first loop pass, 0x2n = later passes
+  static void bootTrace(uint8_t stage) {
+    uint8_t sd_enabled = 0;
+    sd_softdevice_is_enabled(&sd_enabled);
+    if (sd_enabled) {
+      sd_power_gpregret_clr(1, 0xFF);
+      sd_power_gpregret_set(1, stage);
+    } else {
+      NRF_POWER->GPREGRET2 = stage;
+    }
+  }
+  static void bootTraceArmWatchdog() {
+    NRF_WDT->CONFIG = WDT_CONFIG_SLEEP_Run << WDT_CONFIG_SLEEP_Pos;
+    NRF_WDT->CRV = 32768 * 10;   // 10 seconds
+    NRF_WDT->RREN = WDT_RREN_RR0_Enabled << WDT_RREN_RR0_Pos;
+    NRF_WDT->TASKS_START = 1;
+  }
+  #define BOOT_TRACE(n)  bootTrace(n)
+  #define LOOP_TRACE(n)  bootTrace(trace_loop_base + (n))
+#else
+  #define BOOT_TRACE(n)
+  #define LOOP_TRACE(n)
+#endif
 
 /* WIFI RECONNECT TRACKERS */
 #ifdef ENABLE_WIFI_INTERFACE
@@ -134,6 +197,10 @@ void halt() {
 
 void setup() {
   Serial.begin(115200);
+#if defined(BOOT_STAGE_TRACE) && defined(NRF52_PLATFORM)
+  uint8_t last_stage = NRF_POWER->GPREGRET2;     // read before board.begin() clears it
+  uint32_t last_reset = NRF_POWER->RESETREAS;
+#endif
   board.begin();
 
 #ifdef HAS_EXTERNAL_WATCHDOG
@@ -149,9 +216,18 @@ void setup() {
     disp->setTextSize(2);
   #endif
     disp->drawTextCentered(disp->width() / 2, 28, "Loading...");
+  #if defined(BOOT_STAGE_TRACE) && defined(NRF52_PLATFORM)
+    char trace_txt[32];
+    sprintf(trace_txt, "last=%02X rst=%lX", last_stage, (unsigned long)last_reset);
+    disp->drawTextCentered(disp->width() / 2, 44, trace_txt);
     disp->endFrame();
+    delay(8000);   // time to read it
+  #else
+    disp->endFrame();
+  #endif
   }
 #endif
+  BOOT_TRACE(1);
 
   if (!radio_init()) { halt(); }
 
@@ -171,14 +247,36 @@ void setup() {
       ExtraFS.begin();
   #endif
   #endif
+#if defined(FORMAT_FS_ON_BOOT)
+  // One-off recovery image: wipe both filesystems (identity, prefs, contacts, channels), then stop.
+  {
+    bool ok = store.formatFileSystem();
+    Serial.println(ok ? "FORMAT: OK" : "FORMAT: FAILED");
+  #ifdef DISPLAY_CLASS
+    if (disp != NULL) {
+      disp->startFrame();
+      disp->drawTextCentered(disp->width() / 2, 20, ok ? "Storage erased" : "Erase FAILED");
+      disp->drawTextCentered(disp->width() / 2, 40, "Flash firmware now");
+      disp->endFrame();
+    }
+  #endif
+    while (1) { Serial.println(ok ? "FORMAT: OK" : "FORMAT: FAILED"); delay(1000); }
+  }
+#endif
+  BOOT_TRACE(2);
   store.begin();
+  BOOT_TRACE(3);
   the_mesh.begin();
+  BOOT_TRACE(4);
 #elif defined(RP2040_PLATFORM)
   LittleFS.begin();
   store.begin();
   the_mesh.begin();
 #elif defined(ESP32)
   SPIFFS.begin(true);
+  store.begin();
+  the_mesh.begin();
+#elif defined(ARDULINUX_PLATFORM)
   store.begin();
   the_mesh.begin();
 #else
@@ -254,6 +352,27 @@ void setup() {
   }
 #endif
 
+// add web interface
+#if defined(ENABLE_WEB_INTERFACE)
+  web_interface.setDataDir(ardulinuxVFS->mountpoint());   // message history is kept next to the node's own files
+#if defined(LINUX_SHARED_RADIO_CLIENT)
+  web_interface.setLoopbackProbe([]() { return radio_driver.lastRxWasLoopback(); });   // packets from the co-hosted repeater
+  web_interface.setYagiRxProbe([](RxSourceInfo& i) {   // which antenna(s) heard the packet just received
+    return radio_driver.getLastRxSource(i.src, i.main_snr4, i.main_rssi, i.yagi_snr4, i.yagi_rssi);
+  });
+#endif
+  web_interface.setDirectory(board.config.directory_url, board.config.directory_km, board.config.directory_center);
+  web_interface.setObserver(board.config.observer_url);
+  web_interface.setRouteTriesDefault(board.config.web_route_tries);
+  if (web_interface.begin(board.config.web_bind, board.config.web_port, board.config.web_password)) {
+    Serial.printf("Web interface on http://%s:%d/%s\n", board.config.web_bind, board.config.web_port,
+                  board.config.web_password[0] ? " (password required)" : " (NO PASSWORD: anyone who can reach this port controls the node)");
+    interface_manager.addInterface(InterfaceType::WiFi, &web_interface);
+  } else {
+    Serial.println("Web interface: unavailable (see stderr)");
+  }
+#endif
+
 // add usb interface
 #if defined(ENABLE_USB_INTERFACE)
   usb_serial_interface.begin(Serial);
@@ -274,8 +393,11 @@ void setup() {
   interface_manager.addInterface(InterfaceType::HardwareSerial, &hardware_serial_interface);
 #endif
 
+  BOOT_TRACE(5);
   the_mesh.startInterface(interface_manager);
+  BOOT_TRACE(6);
   sensors.begin();
+  BOOT_TRACE(7);
 
 #if ENV_INCLUDE_GPS == 1
   the_mesh.applyGpsPrefs();
@@ -287,17 +409,49 @@ void setup() {
 #endif
 
   board.onBootComplete();
+  BOOT_TRACE(8);
+#if defined(BOOT_STAGE_TRACE) && defined(NRF52_PLATFORM)
+  bootTraceArmWatchdog();
+#endif
 }
 
 void loop() {
+#if defined(BOOT_STAGE_TRACE) && defined(NRF52_PLATFORM)
+  NRF_WDT->RR[0] = WDT_RR_RR_Reload;
+#endif
+  LOOP_TRACE(1);
+#if defined(LINUX_SHARED_RADIO_CLIENT)
+  {
+    // Radio settings belong to the repeater daemon that owns the hardware. Mirror
+    // them into prefs so the app is shown what is really in use (not saved).
+    float freq, bw; uint8_t sf, cr; int8_t tx_power;
+    if (radio_driver.getHubParams(freq, bw, sf, cr, tx_power)) {
+      NodePrefs* p = the_mesh.getNodePrefs();
+      p->freq = freq; p->bw = bw; p->sf = sf; p->cr = cr; p->tx_power_dbm = tx_power;
+    }
+  #if defined(ENABLE_WEB_INTERFACE)
+    web_interface.setRadioConnected(radio_driver.isConnected());
+    // "Yagi mode" is a setting of the web page, kept on the node; the radio reads it when a send starts
+    radio_driver.setYagiMode(web_interface.yagiMode());
+    web_interface.setYagiState(radio_driver.yagiConfigured(), radio_driver.yagiInitialised(), radio_driver.yagiActive(),
+                               radio_driver.yagiError()[0] ? radio_driver.yagiError() : NULL);
+  #endif
+  }
+#endif
   the_mesh.loop();
+  LOOP_TRACE(2);
   interface_manager.loop();
+  LOOP_TRACE(3);
   sensors.loop();
+  LOOP_TRACE(4);
 #ifdef DISPLAY_CLASS
   ui_task.loop();
 #endif
+  LOOP_TRACE(5);
   rtc_clock.tick();
+  LOOP_TRACE(6);
   board.loop();
+  LOOP_TRACE(7);
 #ifdef HAS_EXTERNAL_WATCHDOG
   external_watchdog.loop();
 #endif
@@ -307,6 +461,13 @@ void loop() {
     board.sleep(0); // nrf ignores seconds param, sleeps whenever possible
 #endif
   }
+#if defined(ARDULINUX_PLATFORM)
+  delay(1);   // don't spin a CPU core
+#endif
+#if defined(BOOT_STAGE_TRACE) && defined(NRF52_PLATFORM)
+  LOOP_TRACE(8);
+  trace_loop_base = 0x20;
+#endif
 
 #ifdef ENABLE_WIFI_INTERFACE
   if (wifi_enabled) {

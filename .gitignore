@@ -17,3 +17,11 @@ compile_commands.json
 .venv/
 venv/
 platformio.local.ini
+
+# pi-meshcore: local, site-specific material that must never be committed
+__pycache__/
+/scripts-local/
+/reports/
+/research_notes/
+/*.uf2
+/variants/rak3401/local_radio.h

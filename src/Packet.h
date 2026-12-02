@@ -49,6 +49,11 @@ public:
   uint8_t path[MAX_PATH_SIZE];
   uint8_t payload[MAX_PACKET_PAYLOAD];
   int8_t _snr;
+  // Which antenna(s) of a dual-antenna radio heard this packet (see Radio::getLastRxSource): 0 the main one
+  // only or an ordinary radio, 1 the second only, 2 both. _snr is then the better one's; these hold the
+  // main radio's SNR x4 and the second radio's SNR x4 and RSSI.
+  uint8_t _rx_src;
+  int8_t _rx_main_snr, _rx_yagi_snr, _rx_yagi_rssi;
 
   /**
    * \brief calculate the hash of payload + type

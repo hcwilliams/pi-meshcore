@@ -8,6 +8,7 @@ Packet::Packet() {
   header = 0;
   path_len = 0;
   payload_len = 0;
+  _rx_src = 0; _rx_main_snr = _rx_yagi_snr = _rx_yagi_rssi = 0;
 }
 
 bool Packet::isValidPathLen(uint8_t path_len) {

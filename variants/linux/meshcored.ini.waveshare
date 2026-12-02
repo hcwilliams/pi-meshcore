@@ -23,3 +23,7 @@ admin_password = changeme
 lat = 0.0
 lon = 0.0
 
+# Share the radio with a companion node on this machine (meshcored-companion,
+# see README "Companion node"). Leave unset to keep the radio to the repeater.
+# Under the systemd unit, /run/meshcored is provided by RuntimeDirectory.
+#radio_share_path = /run/meshcored/radio

@@ -40,6 +40,30 @@ class LinuxSX1262 : public SX1262 {
       return true;
     }
 
+    // The same bring-up as std_init(), but from explicit settings instead of board.config: for a second
+    // radio in a process whose board.config describes the first (the companion's Yagi radio).
+    bool init_custom(float freq, float bw, uint8_t sf, uint8_t cr, int8_t tx_power, float tcxo, float current_limit,
+                     bool dio2_as_rf_switch, bool rx_boosted_gain, uint32_t rxen_pin, uint32_t txen_pin)
+    {
+      int status = begin(freq, bw, sf, cr, RADIOLIB_SX126X_SYNC_WORD_PRIVATE, tx_power, SX126X_PREAMBLE_LENGTH, tcxo);
+      if (status == RADIOLIB_ERR_SPI_CMD_FAILED || status == RADIOLIB_ERR_SPI_CMD_INVALID) {
+        status = begin(freq, bw, sf, cr, RADIOLIB_SX126X_SYNC_WORD_PRIVATE, tx_power, SX126X_PREAMBLE_LENGTH, 0.0f);
+      }
+      if (status != RADIOLIB_ERR_NONE) {
+        init_status = status;
+        return false;
+      }
+      setCRC(1);
+      setCurrentLimit(current_limit);
+      setDio2AsRfSwitch(dio2_as_rf_switch);
+      setRxBoostedGainMode(rx_boosted_gain);
+      if (rxen_pin != RADIOLIB_NC || txen_pin != RADIOLIB_NC) {
+        setRfSwitchPins(rxen_pin, txen_pin);
+      }
+      return true;
+    }
+    int init_status = 0;   // RadioLib status of the last failed init_custom()
+
     bool isReceiving() {
       uint16_t irq = getIrqFlags();
       bool detected = (irq & SX126X_IRQ_HEADER_VALID) || (irq & SX126X_IRQ_PREAMBLE_DETECTED);

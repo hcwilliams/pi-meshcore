@@ -431,8 +431,18 @@ void MyMesh::sendFloodReply(mesh::Packet* packet, unsigned long delay_millis, ui
   }
 }
 
+#if defined(ARDULINUX_PLATFORM)
+  // Implemented in main.cpp, beside the shared radio: a companion node on this machine uses the
+  // same radio, and repeating its flood packets from the same antenna only costs airtime.
+  bool cohostBlocksForward(const mesh::Packet *packet);
+  bool cohostCommand(const char *command, char *reply);   // 'get repeat.cohost' / 'set repeat.cohost on|off'
+#endif
+
 bool MyMesh::allowPacketForward(const mesh::Packet *packet) {
   if (_prefs.disable_fwd) return false;
+#if defined(ARDULINUX_PLATFORM)
+  if (packet->isRouteFlood() && cohostBlocksForward(packet)) return false;
+#endif
   if (packet->isRouteFlood()
       && mesh::isFloodHopLimitExceeded(packet, _prefs.flood_max, _prefs.flood_max_unscoped, _prefs.flood_max_advert)) {
     return false;
@@ -1296,6 +1306,10 @@ void MyMesh::handleCommand(uint32_t sender_timestamp, char *command, char *reply
       sendNodeDiscoverReq();
       strcpy(reply, "OK - Discover sent");
     }
+#if defined(ARDULINUX_PLATFORM)
+  } else if (cohostCommand(command, reply)) {
+    // handled
+#endif
   } else{
     _cli.handleCommand(sender_timestamp, command, reply);  // common CLI commands
   }

@@ -204,6 +204,9 @@ void Dispatcher::checkRecv() {
       } else {
         if (tryParsePacket(pkt, raw, len)) {
           pkt->_snr = _radio->getLastSNR() * 4.0f;
+          pkt->_rx_src = 0; pkt->_rx_main_snr = pkt->_snr; pkt->_rx_yagi_snr = pkt->_rx_yagi_rssi = 0;
+          int8_t main_rssi;
+          _radio->getLastRxSource(pkt->_rx_src, pkt->_rx_main_snr, main_rssi, pkt->_rx_yagi_snr, pkt->_rx_yagi_rssi);
           score = _radio->packetScore(_radio->getLastSNR(), len);
           air_time = _radio->getEstAirtimeFor(len);
           rx_air_time += air_time;
@@ -360,6 +363,7 @@ Packet* Dispatcher::obtainNewPacket() {
   } else {
     pkt->payload_len = pkt->path_len = 0;
     pkt->_snr = 0;
+    pkt->_rx_src = 0;
   }
   return pkt;
 }

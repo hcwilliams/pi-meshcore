@@ -288,7 +288,141 @@ uint8_t MyMesh::getExtraAckTransmitCount() const {
   return _prefs.multi_acks;
 }
 
+#if defined(ARDULINUX_PLATFORM)
+#include <helpers/linux/SharedRadio.h>   // LOOPBACK_SNR, LOOPBACK_RSSI
+
+// A packet of ours has left the radio. One that travels along a route is watched for its first hop.
+#if defined(ENABLE_WEB_INTERFACE)
+  void webNoteOwnTx(const mesh::Packet *pkt);
+  void webNoteHop(uint8_t type, uint8_t dest, bool passed, uint8_t sends);
+  void webNoteAdvertPath(const uint8_t* pub_key, uint8_t path_len, const uint8_t* path);
+  #define HOP_DONE(w, passed) webNoteHop((w)->pkt.getPayloadType(), (w)->dest, passed, (w)->sends)
+#else
+  #define HOP_DONE(w, passed) ((void)0)
+#endif
+void MyMesh::logTx(mesh::Packet* pkt, int len) {
+#if defined(ENABLE_WEB_INTERFACE)
+  webNoteOwnTx(pkt);
+#endif
+  uint8_t type = pkt->getPayloadType();
+  bool flood = pkt->isRouteFlood();
+  if (flood) {
+    // a flood this node started, of a kind somebody is expected to answer
+    if (pkt->getPathHashCount() != 0 || pkt->payload_len < 2) return;
+    if (type != PAYLOAD_TYPE_TXT_MSG && type != PAYLOAD_TYPE_REQ && type != PAYLOAD_TYPE_ANON_REQ && type != PAYLOAD_TYPE_RESPONSE && type != PAYLOAD_TYPE_PATH) return;
+  } else {
+    if (!pkt->isRouteDirect() || pkt->getPathHashCount() == 0) return;
+    if (type == PAYLOAD_TYPE_TRACE || type == PAYLOAD_TYPE_MULTIPART) return;   // these change on the way: no identical copy to resend
+  }
+  uint8_t hash[MAX_HASH_SIZE];
+  pkt->calculatePacketHash(hash);
+  HopWatch* w = NULL;
+  for (int i = 0; i < HOP_WATCHES; i++) {
+    if (_hop_watch[i].used && memcmp(_hop_watch[i].hash, hash, MAX_HASH_SIZE) == 0) { w = &_hop_watch[i]; break; }
+  }
+  if (!w) {
+    // a new try of the same kind for the same node takes over from the one before: that one is not sent again
+    bool addressed = type == PAYLOAD_TYPE_TXT_MSG || type == PAYLOAD_TYPE_REQ || type == PAYLOAD_TYPE_ANON_REQ || type == PAYLOAD_TYPE_RESPONSE || type == PAYLOAD_TYPE_PATH;
+    for (int i = 0; i < HOP_WATCHES; i++) {
+      HopWatch* o = &_hop_watch[i];
+      if (o->used && addressed && o->pkt.getPayloadType() == type && o->dest == pkt->payload[0] && o->dest != self_id.pub_key[0]) o->used = false;
+    }
+    for (int i = 0; i < HOP_WATCHES && !w; i++) if (!_hop_watch[i].used) w = &_hop_watch[i];
+    if (!w) return;   // all in use: this one goes unwatched
+    w->used = true;
+    w->flood = flood;
+    w->sends = 1;
+    memcpy(w->hash, hash, MAX_HASH_SIZE);
+    w->hops = pkt->getPathHashCount();
+    w->first_len = flood ? 0 : pkt->getPathHashSize();
+    if (!flood) memcpy(w->first, pkt->path, w->first_len);
+    // who it is for, when its payload starts with that node's tag (an answer from there ends the watch)
+    w->dest = (type == PAYLOAD_TYPE_TXT_MSG || type == PAYLOAD_TYPE_REQ || type == PAYLOAD_TYPE_ANON_REQ || type == PAYLOAD_TYPE_RESPONSE || type == PAYLOAD_TYPE_PATH) ? pkt->payload[0] : self_id.pub_key[0];
+    w->pkt = *pkt;
+  }
+  w->len = (uint16_t)len;
+  w->due = futureMillis(hopWait(w));
+}
+
+// How long to wait for a repeater to be heard passing the packet on. A routed packet: the repeater
+// waits up to 1.5 airtimes (default setting) and then needs one airtime to send. A flood: repeaters
+// wait longer, at random, and the repeater sharing this radio sends its own copy first.
+unsigned long MyMesh::hopWait(const HopWatch* w) {
+  uint32_t air = _radio->getEstAirtimeFor(w->len);
+  return w->flood ? air * 7 + 1000 : air * 4 + 800;
+}
+
+void MyMesh::checkHopWatches() {
+  for (int i = 0; i < HOP_WATCHES; i++) {
+    HopWatch* w = &_hop_watch[i];
+    if (!w->used || !millisHasNowPassed(w->due)) continue;
+    char hop[9];
+    mesh::Utils::toHex(hop, w->first, w->first_len);
+    int most = w->flood ? FLOOD_SENDS : HOP_SENDS;
+    if (w->sends >= most) {
+      if (w->flood) printf("hop: no repeater was heard passing a flood on after %d sendings\n", w->sends);
+      else printf("hop: %s was not heard passing a routed packet on after %d sendings\n", hop, w->sends);
+      fflush(stdout);
+      w->used = false;
+      HOP_DONE(w, false);
+      continue;
+    }
+    mesh::Packet* pkt = obtainNewPacket();
+    if (!pkt) { w->due = futureMillis(300); continue; }
+    *pkt = w->pkt;
+    if (w->flood) printf("hop: no repeater was heard passing a flood on; sending it again (%d of %d)\n", w->sends + 1, most);
+    else printf("hop: %s was not heard passing a routed packet on; sending it again (%d of %d)\n", hop, w->sends + 1, most);
+    fflush(stdout);
+    w->due = futureMillis(8000);   // moved on by logTx once it has left; this only covers a sending that never happens
+    w->sends++;                    // counted here too, so a sending that fails cannot repeat for ever
+    sendPacket(pkt, 0, 0);
+  }
+}
+#endif
+
 void MyMesh::logRxRaw(float snr, float rssi, const uint8_t raw[], int len) {
+#if defined(ARDULINUX_PLATFORM)
+  {
+    bool any = false;
+    for (int i = 0; i < HOP_WATCHES; i++) any = any || _hop_watch[i].used;
+    mesh::Packet tmp;
+    if (any && tryParsePacket(&tmp, raw, len)) {
+      uint8_t hash[MAX_HASH_SIZE];
+      tmp.calculatePacketHash(hash);
+      bool cohost = snr == shared_radio::LOOPBACK_SNR && rssi == shared_radio::LOOPBACK_RSSI;   // handed over by the repeater sharing this radio, not heard on air
+      uint8_t ty = tmp.getPayloadType();
+      bool to_me = !cohost && tmp.payload_len >= 2 && tmp.payload[0] == self_id.pub_key[0]
+                   && (ty == PAYLOAD_TYPE_PATH || ty == PAYLOAD_TYPE_RESPONSE || ty == PAYLOAD_TYPE_TXT_MSG || ty == PAYLOAD_TYPE_REQ);
+      for (int i = 0; i < HOP_WATCHES; i++) {
+        HopWatch* w = &_hop_watch[i];
+        if (!w->used) continue;
+        if (to_me && tmp.payload[1] == w->dest && w->dest != self_id.pub_key[0]) { w->used = false; HOP_DONE(w, true); continue; }   // the node it was for has answered
+        if (memcmp(w->hash, hash, MAX_HASH_SIZE) != 0) continue;
+        if (w->flood) {
+          // the same flood with a repeater on its path, heard on air: it is on its way
+          if (tmp.isRouteFlood() && tmp.getPathHashCount() > 0 && !cohost) { w->used = false; HOP_DONE(w, true); }
+          continue;
+        }
+        if (!tmp.isRouteDirect() || tmp.getPathHashCount() >= w->hops) continue;
+        // the same packet with fewer hops left to go: the first repeater (or one after it) passed it on
+        if (cohost && tmp.getPathHashCount() > 0) {
+          // that repeater sends once and does not listen for the next one. Carry on watching in its place:
+          // what is sent again is its copy (the repeater itself would ignore the original a second time)
+          w->pkt = tmp;
+          w->hops = tmp.getPathHashCount();
+          w->first_len = tmp.getPathHashSize();
+          memcpy(w->first, tmp.path, w->first_len);
+          w->sends = 1;
+          w->len = (uint16_t)len;
+          w->due = futureMillis(hopWait(w));
+        } else {
+          w->used = false;
+          HOP_DONE(w, true);
+        }
+      }
+    }
+  }
+#endif
   if (_serial->isConnected() && len + 3 <= MAX_FRAME_SIZE) {
     int i = 0;
     out_frame[i++] = PUSH_CODE_LOG_RX_DATA;
@@ -366,6 +500,10 @@ void MyMesh::onDiscoveredContact(ContactInfo &contact, bool is_new, uint8_t path
     }
   }
 
+#if defined(ENABLE_WEB_INTERFACE)
+  if (path && mesh::Packet::isValidPathLen(path_len)) webNoteAdvertPath(contact.id.pub_key, path_len, path);
+#endif
+
   // add inbound-path to mem cache
   if (path && mesh::Packet::isValidPathLen(path_len)) {  // check path is valid
     AdvertPath* p = advert_paths;
@@ -437,6 +575,31 @@ ContactInfo*  MyMesh::processAck(const uint8_t *data) {
   return checkConnectionsAck(data);
 }
 
+// This node's advert, with as much of its position as the location policy allows: none, the exact
+// position, or one rounded to a coarse grid so that it shows the area but not the address.
+#define ADVERT_LOC_GENERAL_1KM    2   // rounded to 0.01 of a degree, roughly 1 km
+#define ADVERT_LOC_GENERAL_10KM   3   // rounded to 0.1 of a degree, roughly 10 km
+mesh::Packet* MyMesh::createAdvertByPolicy() {
+  uint8_t policy = _prefs.advert_loc_policy;
+  if (policy == ADVERT_LOC_NONE) return createSelfAdvert(_prefs.node_name);
+  double lat = sensors.node_lat, lon = sensors.node_lon;
+  if (policy == ADVERT_LOC_GENERAL_1KM || policy == ADVERT_LOC_GENERAL_10KM) {
+    double grid = (policy == ADVERT_LOC_GENERAL_1KM) ? 100.0 : 10.0;
+    lat = round(lat * grid) / grid;
+    lon = round(lon * grid) / grid;
+  }
+  return createSelfAdvert(_prefs.node_name, lat, lon);
+}
+
+// The web page can show the repeaters a message came through. The queued frame only has room
+// for the hop count, so the web interface is told the path separately (see main.cpp).
+#if defined(ENABLE_WEB_INTERFACE)
+  void webNoteMessagePath(const uint8_t frame[], int len, const mesh::Packet *pkt);
+  #define NOTE_MESSAGE_PATH(frame, len, pkt)  webNoteMessagePath(frame, len, pkt)
+#else
+  #define NOTE_MESSAGE_PATH(frame, len, pkt)
+#endif
+
 void MyMesh::queueMessage(const ContactInfo &from, uint8_t txt_type, mesh::Packet *pkt,
                           uint32_t sender_timestamp, const uint8_t *extra, int extra_len, const char *text) {
   int i = 0;
@@ -465,6 +628,7 @@ void MyMesh::queueMessage(const ContactInfo &from, uint8_t txt_type, mesh::Packe
   memcpy(&out_frame[i], text, tlen);
   i += tlen;
   addToOfflineQueue(out_frame, i);
+  NOTE_MESSAGE_PATH(out_frame, i, pkt);
 
   if (_serial->isConnected()) {
     uint8_t frame[1];
@@ -581,6 +745,7 @@ void MyMesh::onChannelMessageRecv(const mesh::GroupChannel &channel, mesh::Packe
   memcpy(&out_frame[i], text, tlen);
   i += tlen;
   addToOfflineQueue(out_frame, i);
+  NOTE_MESSAGE_PATH(out_frame, i, pkt);
 
   if (_serial->isConnected()) {
     uint8_t frame[1];
@@ -625,6 +790,7 @@ void MyMesh::onChannelDataRecv(const mesh::GroupChannel &channel, mesh::Packet *
     i += copy_len;
   }
   addToOfflineQueue(out_frame, i);
+  NOTE_MESSAGE_PATH(out_frame, i, pkt);
 
   if (_serial->isConnected()) {
     uint8_t frame[1];
@@ -909,6 +1075,9 @@ MyMesh::MyMesh(mesh::Radio &radio, mesh::RNG &rng, mesh::RTCClock &rtc, SimpleMe
   next_ack_idx = 0;
   sign_data = NULL;
   dirty_contacts_expiry = 0;
+#if defined(ARDULINUX_PLATFORM)
+  for (int i = 0; i < HOP_WATCHES; i++) _hop_watch[i].used = false;
+#endif
   memset(advert_paths, 0, sizeof(advert_paths));
   memset(send_scope.key, 0, sizeof(send_scope.key));
   send_unscoped = false;
@@ -1059,7 +1228,7 @@ void MyMesh::handleCmdFrame(size_t len) {
     int i = 0;
     out_frame[i++] = RESP_CODE_DEVICE_INFO;
     out_frame[i++] = FIRMWARE_VER_CODE;
-    out_frame[i++] = MAX_CONTACTS / 2;   // v3+
+    out_frame[i++] = (MAX_CONTACTS / 2 > 255) ? 255 : (MAX_CONTACTS / 2);   // v3+ (one byte: an app is told at most 510)
     out_frame[i++] = MAX_GROUP_CHANNELS; // v3+
     memcpy(&out_frame[i], &_prefs.ble_pin, 4);
     i += 4;
@@ -1296,11 +1465,7 @@ void MyMesh::handleCmdFrame(size_t len) {
     }
   } else if (cmd_frame[0] == CMD_SEND_SELF_ADVERT) {
     mesh::Packet* pkt;
-    if (_prefs.advert_loc_policy == ADVERT_LOC_NONE) {
-      pkt = createSelfAdvert(_prefs.node_name);
-    } else {
-      pkt = createSelfAdvert(_prefs.node_name, sensors.node_lat, sensors.node_lon);
-    }
+    pkt = createAdvertByPolicy();
     if (pkt) {
       if (len >= 2 && cmd_frame[1] == 1) { // optional param (1 = flood, 0 = zero hop)
         unsigned long delay_millis = 0;
@@ -1380,11 +1545,7 @@ void MyMesh::handleCmdFrame(size_t len) {
     if (len < 1 + PUB_KEY_SIZE) {
       // export SELF
       mesh::Packet* pkt;
-      if (_prefs.advert_loc_policy == ADVERT_LOC_NONE) {
-        pkt = createSelfAdvert(_prefs.node_name);
-      } else {
-        pkt = createSelfAdvert(_prefs.node_name, sensors.node_lat, sensors.node_lon);
-      }
+      pkt = createAdvertByPolicy();
       if (pkt) {
         pkt->header |= ROUTE_TYPE_FLOOD; // would normally be sent in this mode
 
@@ -2426,6 +2587,10 @@ void MyMesh::loop() {
 #endif
   }
 
+#if defined(ARDULINUX_PLATFORM)
+  checkHopWatches();
+#endif
+
   // is there are pending dirty contacts write needed?
   if (dirty_contacts_expiry && millisHasNowPassed(dirty_contacts_expiry)) {
     saveContacts();
@@ -2435,11 +2600,7 @@ void MyMesh::loop() {
 
 bool MyMesh::advert() {
   mesh::Packet* pkt;
-  if (_prefs.advert_loc_policy == ADVERT_LOC_NONE) {
-    pkt = createSelfAdvert(_prefs.node_name);
-  } else {
-    pkt = createSelfAdvert(_prefs.node_name, sensors.node_lat, sensors.node_lon);
-  }
+  pkt = createAdvertByPolicy();
   if (pkt) {
     sendZeroHop(pkt);
     return true;
