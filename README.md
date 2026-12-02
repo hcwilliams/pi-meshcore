@@ -1,3 +1,126 @@
+# pi-meshcore
+
+A fork of [MeshCore](https://github.com/meshcore-dev/MeshCore) that runs MeshCore nodes as Linux
+daemons on a Raspberry Pi:
+
+- `meshcored`, a repeater (PlatformIO env `linux_repeater`), and
+- `meshcored-companion`, a companion (chat) node with a built-in web page (env `linux_companion`).
+
+It keeps upstream's history up to commit `75b04ef0` (2026-11-14), merges the Linux target from
+upstream pull request #2025 on top, then adds its own commits. MIT licensed, like upstream.
+
+**Status.** A personal project running on one site. Exercised daily: the repeater on a USB KISS
+modem, the radio shared by both daemons, two-radio receive, and messaging through the web page.
+Experimental: MCOimg pictures. The decoder is checked against the format's published fixtures;
+pictures drawn here have not yet been confirmed to display in other apps, and the drawing dialog
+has only been tested with a stub DOM, not in real browsers.
+
+## Hardware
+
+- A Raspberry Pi (or similar Linux board) with an SX1262 LoRa module on SPI. Config templates are
+  provided for the Waveshare SX1262 HAT, the PoW SX1262 HAT, and the RAK6421 WisBlock Pi HAT with a
+  RAK13300 in IO slot 1 or 2 (`variants/linux/meshcored.ini.*`).
+- Or, instead of the SPI module, a LoRa board running MeshCore's KISS modem firmware
+  (`examples/kiss_modem`) on a USB port.
+- Optionally a second SX1262 for the companion, intended for a directional antenna.
+
+## What is different from upstream
+
+The upstream repository (at `75b04ef0`) has no Linux target, no host-side driver that uses its KISS
+modem firmware as a radio, and no web companion. This fork adds:
+
+- **Linux target** (from PR #2025): config in an INI file, data in a directory, a systemd unit, the
+  repeater CLI on a local pseudo-terminal.
+- **SX1262 over SPI or a USB KISS modem**, chosen at start-up by `radio_modem`. The modem may be
+  unplugged and re-plugged while the daemon runs.
+- **One radio shared by two daemons.** The repeater owns the radio and shares it with the companion
+  over a Unix socket: both receive every packet, each hears the other's transmissions as if on air
+  (so the repeater repeats the companion), and transmissions are serialised.
+- **Two-radio receive.** The companion can add a second radio of its own; a packet heard on both is
+  delivered once, with each antenna's SNR and RSSI recorded, and it can transmit through either.
+- **Companion web service.** A web page and a WebSocket carrying the companion protocol. Sending,
+  retrying and filing of messages run in the daemon, not the browser, so every device sees the same
+  history. The page shows and sends MCOimg pictures.
+- The companion resends its own packets when no repeater is heard passing them on; the repeater can
+  be told not to re-flood the co-hosted companion's packets (`set repeat.cohost off`).
+
+Small changes reach other targets too (a receive-source hook in `Dispatcher`/`Packet`, a rounded
+advert position for location-policy values 2 and 3, RAK WisMesh Pocket V3 build environments).
+[FORK.md](docs/pi-meshcore/FORK.md) lists every changed file.
+
+## Quick start
+
+```sh
+sudo apt install -y pkg-config libgpiod-dev        # build dependencies
+FIRMWARE_VERSION=dev pio run -e linux_repeater -e linux_companion
+# binaries: .pio/build/linux_repeater/meshcored, .pio/build/linux_companion/meshcored-companion
+# example configs: variants/linux/meshcored.ini* and variants/linux/companion.ini (-> /etc/meshcored/)
+# systemd units:   variants/linux/meshcored.service, variants/linux/meshcored-companion.service
+# udev rule:       variants/linux/99-meshcore.rules
+pio test -e native                                  # host unit tests
+# then open http://<pi>:8080/ (set web_password in companion.ini first)
+```
+
+The full install (user and group, SPI/GPIO access, radio sharing, the USB modem) is in
+[variants/linux/README.md](variants/linux/README.md).
+
+## Security
+
+The web service is meant for a trusted LAN only:
+
+- plain HTTP, no TLS: messages, channel secrets and the password cross the network in clear text;
+- the password travels in the URL query string (`?key=`) of every API request and of the WebSocket,
+  and the page stores it in the browser's `localStorage`;
+- password attempts are not rate-limited, and with `web_password` empty there is no authentication
+  at all.
+
+Never expose the port to the internet. For remote access put it behind a VPN, or behind a TLS
+reverse proxy with its own authentication (`web_bind = 127.0.0.1`).
+
+Outside connections: by default the daemons make none. The node-directory and observer lookups are
+opt-in (`directory_url` and `observer_url` in `companion.ini`, both `off` by default; when enabled
+they are fetched by a `python3` helper, and the observer lookup also asks OpenStreetMap's Nominatim
+for place names). The page's maps load Leaflet from unpkg.com and tiles from OpenStreetMap in the
+browser.
+
+## Known issues
+
+- A companion send can be logged as failed and still be transmitted: the shared radio may hold a
+  companion packet for up to 4 s waiting for a clear channel, while the companion gives up after
+  1.5 times the packet's airtime.
+- Each daemon keeps its own duty-cycle budget, so together they can use more airtime than one node.
+- The shared radio serves one companion only, and both daemons must come from the same build.
+- Only one web page session at a time: opening the page elsewhere closes the previous one.
+- The Linux companion has no BLE or USB-serial interface; the phone app cannot connect to it.
+- A channel message counts as sent when a repeater is heard relaying it; there is no end-to-end
+  confirmation.
+
+## Documentation
+
+- [docs/pi-meshcore/FORK.md](docs/pi-meshcore/FORK.md): provenance, changes to upstream files,
+  moving to a newer upstream.
+- [docs/pi-meshcore/RADIOS.md](docs/pi-meshcore/RADIOS.md): the radio layer.
+- [docs/pi-meshcore/WEB.md](docs/pi-meshcore/WEB.md): the companion web service and page.
+- [docs/pi-meshcore/mcoimg-viewing.md](docs/pi-meshcore/mcoimg-viewing.md),
+  [mcoimg-sending.md](docs/pi-meshcore/mcoimg-sending.md): MCOimg pictures in the web companion.
+- [test/web/README.md](test/web/README.md): web page, service and contract tests.
+- [variants/linux/README.md](variants/linux/README.md): installing and configuring the daemons.
+
+`CONTRIBUTING.md`, `SECURITY.md` and `RELEASE.md` are upstream's and describe the upstream
+project's process, not this fork's.
+
+## Credits
+
+- The MeshCore project and its contributors; upstream history is preserved in this repository.
+- The Linux target: upstream pull request #2025 by l5yth, with commits by l5y, Grzegorz Godlewski
+  and Robert Grizzell.
+- The MCOimg format and reference codec: the MCO Advanced project, MIT licensed, copyright zjs81
+  (see `docs/pi-meshcore/mcoimg-reference/LICENSE`).
+
+---
+
+# Upstream MeshCore README
+
 ## About MeshCore
 
 MeshCore is a lightweight, portable C++ library that enables multi-hop packet routing for embedded projects using LoRa and other packet radios. It is designed for developers who want to create resilient, decentralized communication networks that work without the internet.
